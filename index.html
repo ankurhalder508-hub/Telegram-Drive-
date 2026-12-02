@@ -1,0 +1,402 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Telegram Drive</title>
+<style>
+  body{font-family:system-ui,sans-serif;margin:0;background:#111;color:#eee}
+  .wrap{max-width:720px;margin:auto;padding:12px}
+  input,button{font-size:16px;padding:10px;margin:4px 0;width:100%;box-sizing:border-box;border-radius:8px;border:1px solid #333;background:#1c1c1c;color:#eee}
+  button{background:#2a6df4;border:none;cursor:pointer}
+  button.small{width:auto;margin:0 0 0 6px;padding:6px 10px;background:#333;font-size:13px}
+  button.ghost{background:#333}
+  .row{display:flex;align-items:center;gap:6px;padding:10px 4px;border-bottom:1px solid #222}
+  .row .name{flex:1;word-break:break-all;cursor:pointer}
+  .crumb{margin:8px 0;color:#8ab4ff;word-break:break-all}
+  .crumb span{cursor:pointer}
+  .bar{display:flex;gap:8px;flex-wrap:wrap}
+  .bar button{width:auto;flex:1}
+  .head{display:flex;justify-content:space-between;align-items:center}
+  .head button{width:auto;margin:0;padding:6px 12px;background:#333;font-size:14px}
+  label{font-size:14px;color:#aaa}
+  #say{color:#ffb4b4;font-size:14px;min-height:20px;margin:8px 0;word-break:break-word}
+  .hidden{display:none}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <!-- Settings -->
+  <div id="settings" class="hidden">
+    <h3>Settings</h3>
+    <label>API ID</label>
+    <input id="setApiId" placeholder="API ID">
+    <label>API Hash</label>
+    <input id="setApiHash" placeholder="API Hash">
+    <button id="btnSaveSettings">Save</button>
+    <button id="btnResetSettings" class="ghost">Reset to default</button>
+    <button id="btnCloseSettings" class="ghost">Close</button>
+    <p style="font-size:13px;color:#aaa">If you change API ID or Hash, you will need to log in again.</p>
+  </div>
+
+  <!-- Login -->
+  <div id="login">
+    <div class="head">
+      <h3>Telegram Login</h3>
+      <button id="btnOpenSettings">⚙ Settings</button>
+    </div>
+    <div style="display:flex;gap:8px">
+      <select id="country" style="width:40%;font-size:16px;padding:10px;margin:4px 0;border-radius:8px;border:1px solid #333;background:#1c1c1c;color:#eee">
+        <option value="+880">Bangladesh (+880)</option>
+        <option value="+91">India (+91)</option>
+      </select>
+      <input id="phone" placeholder="Number, e.g. 01XXXXXXXXX">
+    </div>
+    <button id="btnSend">Send code</button>
+    <div id="codeBox" class="hidden">
+      <input id="code" placeholder="OTP code from Telegram">
+      <input id="pass" type="password" placeholder="2FA password (if set)">
+      <button id="btnCode">Log in</button>
+    </div>
+  </div>
+
+  <!-- Main app -->
+  <div id="app" class="hidden">
+    <div class="head">
+      <h3>Telegram Drive</h3>
+      <button id="btnOpenSettings2">⚙ Settings</button>
+    </div>
+    <div class="crumb" id="crumb"></div>
+    <div class="bar">
+      <button id="btnUpload">Upload file</button>
+      <button id="btnFolder">New folder</button>
+      <button id="btnLogout">Log out</button>
+    </div>
+    <input type="file" id="fileInput" multiple class="hidden">
+    <div id="list"></div>
+  </div>
+
+  <div id="say"></div>
+</div>
+
+<script>
+// ---------- Config ----------
+const DEFAULT_CRED = { apiId: 24147145, apiHash: "a615412f3040646ff9702d08882544f4" };
+
+// Libraries are tried in this order
+const LIB_SOURCES = [
+  "https://esm.sh/telegram@2.26.22?bundle",
+  "https://cdn.jsdelivr.net/npm/telegram@2.26.22/+esm",
+];
+
+// ---------- Helpers ----------
+const $ = id => document.getElementById(id);
+const say = m => { $('say').textContent = m; };
+const parentOf = p => p.split('/').slice(0, -1).join('/');
+window.addEventListener('error', e => say('Script error: ' + e.message));
+window.addEventListener('unhandledrejection', e => say('Error: ' + (e.reason && e.reason.message || e.reason)));
+
+let LIB = null;
+async function getLib() {
+  if (LIB) return LIB;
+  // GramJS expects Node globals (Buffer, process) in the browser, so set them first
+  if (!window.Buffer) {
+    const b = await import("https://esm.sh/buffer@6.0.3");
+    window.Buffer = b.Buffer;
+  }
+  if (!window.process) window.process = { env: {}, browser: true, version: '' };
+  if (!window.global) window.global = window;
+  let lastErr = null;
+  for (const url of LIB_SOURCES) {
+    try {
+      say('Loading library... (' + new URL(url).hostname + ')');
+      const m = await import(url);
+      const TelegramClient = m.TelegramClient || (m.default && m.default.TelegramClient);
+      const StringSession = m.StringSession || (m.sessions && m.sessions.StringSession) || (m.default && m.default.sessions && m.default.sessions.StringSession);
+      const CustomFile = m.CustomFile || (m.client && m.client.uploads && m.client.uploads.CustomFile) || (m.default && m.default.CustomFile) || null;
+      if (!TelegramClient || !StringSession) throw new Error('TelegramClient or StringSession not found');
+      LIB = { TelegramClient, StringSession, CustomFile };
+      return LIB;
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+  throw new Error('Library failed to load: ' + (lastErr && lastErr.message));
+}
+
+// Turns a Bangladeshi local number (01XXXXXXXXX) into international format (+8801XXXXXXXXX)
+function normPhone(raw) {
+  let p = (raw || '').replace(/[\s\-()]/g, '');
+  if (!p) return '';
+  if (p.startsWith('+')) return p;
+  if (p.startsWith('00')) return '+' + p.slice(2);
+  if (p.startsWith('0')) return '+880' + p.slice(1);
+  return '+' + p;
+}
+
+// Rejects if a promise takes longer than ms, so a hang shows an error instead of "Connecting..." forever
+function withTimeout(p, ms, label) {
+  return new Promise((res, rej) => {
+    const t = setTimeout(() => rej(new Error(label + ' did not finish within ' + (ms / 1000) + ' seconds. Your network, VPN, or an ISP block may be stopping it.')), ms);
+    p.then(v => { clearTimeout(t); res(v); }, e => { clearTimeout(t); rej(e); });
+  });
+}
+
+let client = null;
+let index = { folders: [], items: [] };
+let indexMsgId = null;
+let cur = '';
+const pending = {};
+const ask = key => new Promise(res => pending[key] = res);
+
+function getCred() {
+  return JSON.parse(localStorage.getItem('tg_cred') || 'null') || DEFAULT_CRED;
+}
+function showOnly(id) {
+  for (const s of ['login', 'app', 'settings']) $(s).classList.toggle('hidden', s !== id);
+}
+function el(tag, text, onclick) {
+  const e = document.createElement(tag);
+  e.textContent = text;
+  if (onclick) e.onclick = onclick;
+  return e;
+}
+function btn(text, fn) {
+  const b = el('button', text, e => { e.stopPropagation(); fn(); });
+  b.className = 'small';
+  return b;
+}
+function row(label, buttons, onclick) {
+  const r = document.createElement('div');
+  r.className = 'row';
+  const n = el('div', label, onclick);
+  n.className = 'name';
+  r.append(n, ...buttons);
+  return r;
+}
+function fmt(b) {
+  if (b < 1024) return b + ' B';
+  if (b < 1048576) return (b / 1024).toFixed(1) + ' KB';
+  if (b < 1073741824) return (b / 1048576).toFixed(1) + ' MB';
+  return (b / 1073741824).toFixed(2) + ' GB';
+}
+
+// ---------- Settings ----------
+$('btnOpenSettings').onclick = openSettings;
+$('btnOpenSettings2').onclick = openSettings;
+function openSettings() {
+  const c = getCred();
+  $('setApiId').value = c.apiId;
+  $('setApiHash').value = c.apiHash;
+  showOnly('settings');
+}
+$('btnCloseSettings').onclick = () => showOnly($('app').dataset.on ? 'app' : 'login');
+$('btnSaveSettings').onclick = () => {
+  const apiId = parseInt($('setApiId').value, 10);
+  const apiHash = $('setApiHash').value.trim();
+  if (!apiId || !apiHash) return alert('Enter both API ID and API Hash');
+  const old = getCred();
+  localStorage.setItem('tg_cred', JSON.stringify({ apiId, apiHash }));
+  if (old.apiId !== apiId || old.apiHash !== apiHash) localStorage.removeItem('tg_session');
+  alert('Saved');
+  location.reload();
+};
+$('btnResetSettings').onclick = () => {
+  localStorage.removeItem('tg_cred');
+  localStorage.removeItem('tg_session');
+  alert('Reset to default');
+  location.reload();
+};
+
+// ---------- Login ----------
+$('btnSend').onclick = async () => {
+  const local = $('phone').value.replace(/[\s\-()]/g, '').replace(/^0+/, '');
+  if (!local) return say('Enter your phone number');
+  const phone = $('country').value + local;
+  try {
+    const { TelegramClient, StringSession } = await getLib();
+    const cred = getCred();
+    client = new TelegramClient(new StringSession(''), cred.apiId, cred.apiHash, { connectionRetries: 2, useWSS: true });
+    say('Step 1/3: connecting to Telegram servers...');
+    await new Promise(r => setTimeout(r, 100)); // let the text paint before heavy work
+    await withTimeout(client.connect(), 25000, 'Connection');
+    say('Step 2/3: connected. Checking account...');
+    if (await withTimeout(client.checkAuthorization(), 25000, 'Account check')) {
+      localStorage.setItem('tg_session', client.session.save());
+      return enterApp();
+    }
+    await client.start({
+      phoneNumber: async () => {
+        say('Step 3/3: sending login code to ' + phone + ' ...');
+        const t = setTimeout(() => say('Sending the code is taking over 25 seconds. The login server may be blocked from your network.'), 25000);
+        window._clearSend = () => clearTimeout(t);
+        return phone;
+      },
+      phoneCode: async () => {
+        if (window._clearSend) window._clearSend();
+        $('codeBox').classList.remove('hidden');
+        say('Enter the code from Telegram');
+        return ask('code');
+      },
+      password: async () => { $('codeBox').classList.remove('hidden'); say('Enter your 2FA password'); return ask('pass'); },
+      onError: e => say('Error: ' + e.message),
+    });
+    localStorage.setItem('tg_session', client.session.save());
+    await enterApp();
+  } catch (e) {
+    say('Failed: ' + e.message);
+  }
+};
+
+$('btnCode').onclick = () => {
+  if (pending.code) { const r = pending.code; delete pending.code; r($('code').value.trim()); }
+  else if (pending.pass) { const r = pending.pass; delete pending.pass; r($('pass').value); }
+  else say('Press "Send code" first');
+};
+
+async function autoLogin() {
+  if (!localStorage.getItem('tg_session')) return;
+  try {
+    const { TelegramClient, StringSession } = await getLib();
+    const cred = getCred();
+    client = new TelegramClient(new StringSession(localStorage.getItem('tg_session')), cred.apiId, cred.apiHash, { connectionRetries: 2, useWSS: true });
+    say('Connecting to Telegram servers...');
+    await withTimeout(client.connect(), 25000, 'Connection');
+    if (await client.checkAuthorization()) await enterApp();
+    else { localStorage.removeItem('tg_session'); say('Please log in again'); }
+  } catch (e) {
+    say('Please log in again: ' + e.message);
+  }
+}
+
+// ---------- Index (folder structure, stored in Saved Messages) ----------
+async function loadIndex() {
+  const found = await client.getMessages('me', { search: 'DRIVE_INDEX', limit: 10 });
+  const m = found.find(x => x.message === 'DRIVE_INDEX' && x.media);
+  if (!m) { index = { folders: [], items: [] }; indexMsgId = null; return; }
+  indexMsgId = m.id;
+  const buf = await client.downloadMedia(m);
+  index = JSON.parse(new TextDecoder().decode(buf));
+}
+
+async function saveIndex() {
+  if (!LIB.CustomFile) throw new Error('CustomFile not found, check the library version');
+  const bytes = new TextEncoder().encode(JSON.stringify(index));
+  const file = new LIB.CustomFile('drive-index.json', bytes.length, '', bytes);
+  const sent = await client.sendFile('me', { file, caption: 'DRIVE_INDEX', forceDocument: true });
+  if (indexMsgId) await client.deleteMessages('me', [indexMsgId], { revoke: true });
+  indexMsgId = sent.id;
+}
+
+async function enterApp() {
+  $('app').dataset.on = '1';
+  showOnly('app');
+  say('Loading folder list...');
+  await loadIndex();
+  render();
+  say('Ready');
+}
+
+// ---------- Actions ----------
+$('btnUpload').onclick = () => $('fileInput').click();
+
+$('fileInput').onchange = async e => {
+  try {
+    if (!LIB.CustomFile) throw new Error('CustomFile not found');
+    for (const f of e.target.files) {
+      say('Uploading: ' + f.name);
+      const bytes = new Uint8Array(await f.arrayBuffer());
+      const file = new LIB.CustomFile(f.name, bytes.length, '', bytes);
+      const sent = await client.sendFile('me', {
+        file,
+        forceDocument: true,
+        progressCallback: p => say(f.name + ': ' + Math.round(p * 100) + '%'),
+      });
+      index.items.push({ name: f.name, folder: cur, msgId: sent.id, size: f.size });
+    }
+    await saveIndex();
+    render();
+    say('Upload complete');
+  } catch (err) {
+    say('Upload failed: ' + err.message);
+  } finally {
+    e.target.value = '';
+  }
+};
+
+$('btnFolder').onclick = async () => {
+  const n = prompt('Folder name');
+  if (!n || !n.trim()) return;
+  const path = cur ? cur + '/' + n.trim() : n.trim();
+  if (!index.folders.includes(path)) index.folders.push(path);
+  await saveIndex();
+  render();
+};
+
+$('btnLogout').onclick = () => {
+  localStorage.removeItem('tg_session');
+  location.reload();
+};
+
+async function download(item) {
+  say('Downloading: ' + item.name);
+  const [msg] = await client.getMessages('me', { ids: [item.msgId] });
+  const buf = await client.downloadMedia(msg, { progressCallback: p => say(item.name + ': ' + Math.round(p * 100) + '%') });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([buf]));
+  a.download = item.name;
+  a.click();
+  say('Download complete');
+}
+
+async function removeItem(item) {
+  if (!confirm('Delete "' + item.name + '"?')) return;
+  await client.deleteMessages('me', [item.msgId], { revoke: true });
+  index.items = index.items.filter(i => i !== item);
+  await saveIndex();
+  render();
+}
+
+function moveItem(item) {
+  const dest = prompt('Move to which folder? (leave empty for root, e.g. Photos/2026)', item.folder);
+  if (dest === null) return;
+  const d = dest.trim();
+  if (d && !index.folders.includes(d)) return alert('This folder does not exist. Create it first.');
+  item.folder = d;
+  saveIndex().then(render);
+}
+
+// ---------- Render ----------
+function go(path) { cur = path; render(); }
+
+function render() {
+  const crumb = $('crumb');
+  crumb.textContent = '';
+  crumb.append(el('span', 'Telegram Drive', () => go('')));
+  let acc = '';
+  for (const p of (cur ? cur.split('/') : [])) {
+    acc = acc ? acc + '/' + p : p;
+    const target = acc;
+    crumb.append(' / ', el('span', p, () => go(target)));
+  }
+
+  const list = $('list');
+  list.textContent = '';
+  for (const f of index.folders.filter(f => parentOf(f) === cur).sort()) {
+    list.append(row('📁 ' + f.split('/').pop(), [], () => go(f)));
+  }
+  for (const it of index.items.filter(i => i.folder === cur)) {
+    list.append(row('📄 ' + it.name + ' (' + fmt(it.size) + ')', [
+      btn('Download', () => download(it)),
+      btn('Move', () => moveItem(it)),
+      btn('Delete', () => removeItem(it)),
+    ]));
+  }
+}
+
+// ---------- Start ----------
+autoLogin();
+</script>
+</body>
+</html>
